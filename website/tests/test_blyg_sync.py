@@ -77,6 +77,7 @@ class FakeStudio:
         self.calls = []
         self.generate_failures = []  # status codes to return on the next generate calls
         self.on_generate = None      # callable(item) run before each generate (to simulate a concurrent edit)
+        self.checkpoint = None       # 'until-proceed' / 'always': Studio 0.70.0's unreadable-links checkpoint
         self.withdrawn = set()
         self.status_override = None
         self.seq = 0
@@ -258,6 +259,8 @@ class FakeStudio:
             bad = self._item_write(item, body)
             if bad:
                 return 409 if bad['code'] == 'revision-conflict' else 400, bad
+            if self.checkpoint == 'always' or (self.checkpoint == 'until-proceed' and not body.get('proceed')):
+                return 200, {'checkpoint': {'read': 8, 'total': 31, 'failed': [{'link': '[[' + 'z' * 26 + ']]', 'reason': 'not read: over the limit of 8 linked items'}]}}
             return self.generate(item, body['scope'])
         if parts[0] == 'items' and parts[2] == 'publish':
             item = self.items[parts[1]]
@@ -518,6 +521,29 @@ class EndToEnd(unittest.TestCase):
         h.run()
         self.assertEqual(len(st.filed()), 3)
         self.assertEqual([i['status'] for i in st.items.values()], ['public'])
+
+    def test_checkpoint_proceeds_once_then_publishes(self):
+        h = history_harness()
+        h.studio.checkpoint = 'until-proceed'
+        h.run()
+        (digest,) = h.studio.items.values()
+        self.assertEqual(digest['status'], 'public')
+        gens = [c[2] for c in h.studio.calls if c[1].endswith('/generate')]
+        self.assertEqual([g.get('proceed', False) for g in gens], [False, True])
+        self.assertIn('checkpoint: 8 of 31 links read', h.out.getvalue())
+
+    def test_checkpoint_twice_leaves_the_draft_for_the_next_run(self):
+        h = history_harness()
+        h.studio.checkpoint = 'always'
+        with self.assertRaises(blyg_sync.GenerationFailed) as cm:
+            h.run()
+        self.assertIn('stays a draft', str(cm.exception))
+        (draft,) = h.studio.items.values()
+        self.assertEqual(draft['status'], 'draft')
+        self.assertFalse([c for c in h.studio.calls if c[1].endswith('/publish')], 'never publishes an unfilled scope')
+        h.studio.checkpoint = None
+        h.run(now=datetime(2026, 11, 1, 6, tzinfo=timezone.utc))
+        self.assertEqual(draft['status'], 'public')
 
     def test_withdrawn_source_is_dropped_not_stuck(self):
         h = history_harness()

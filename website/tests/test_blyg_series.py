@@ -430,6 +430,30 @@ class RunTest(unittest.TestCase):
         self.assertIn('Resuming unfinished questions draft', r['log'])
         self.assertEqual({h['slug'] for h in studio.hoppers}, {'questions', 'concepts'})
 
+    def test_checkpoint_proceeds_and_publishes_the_series_post(self):
+        studio, history = SeriesStudio(self.c), {'days': {}}
+        front(self.c, studio, None, history, MON, create=True)
+        page_id = next(iter(studio.items))
+        studio.checkpoint = 'until-proceed'
+        r = front(self.c, studio, FakeAI(selection=good_selection), history, DAYS['questions'], front_id=page_id)
+        self.assertEqual([d['status'] for d in series_items(studio, 'questions')], ['public'])
+        self.assertTrue(history['days']['2026-11-10']['series']['published'])
+        self.assertIn('without the unreadable links', r['log'])
+        self.assertFalse(F.unresolved_tk(studio.items[page_id]['contentMd']))
+
+    def test_checkpoint_that_persists_falls_back_to_the_featured_note(self):
+        studio, history = SeriesStudio(self.c), {'days': {}}
+        front(self.c, studio, None, history, MON, create=True)
+        page_id = next(iter(studio.items))
+        studio.checkpoint = 'always'
+        r = front(self.c, studio, FakeAI(selection=good_selection), history, DAYS['questions'], front_id=page_id)
+        self.assertEqual([d['status'] for d in series_items(studio, 'questions')], ['draft'])
+        page = studio.items[page_id]
+        self.assertEqual(page['status'], 'public')
+        self.assertIn(F.FEATURED_HEADING, page['contentMd'])
+        self.assertEqual(r['blurb'], 'impyrt')
+        self.assertFalse(F.unresolved_tk(page['contentMd']))
+
     def test_refused_quote_is_dropped_and_retried_once(self):
         studio, history = SeriesStudio(self.c), {'days': {}}
         concept_id = self.c.item_id('raw-notes/commons/glossary/legibility.md')

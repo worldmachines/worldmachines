@@ -47,7 +47,11 @@ How the featured note is chosen:
     note and model produced it. If the blyg refuses (budget spent, provider
     error), a second Workers AI REST call writes the blurb and it goes in as
     `impyrt`; if that fails too, the note's own summary is quoted, undisclosed
-    because nothing generated it here.
+    because nothing generated it here. A checkpoint answer from the blyg (Studio
+    0.70.0: a link on the page could not be read, so nothing was generated) is
+    such a refusal. Before any publish, a featured blurb still left as a TK scope
+    with no output (a run that died mid-way) is rewritten the same way, so the
+    page never stays stuck on "TK scopes are not publish-ready".
 
 The weekly rhythm (blyg_series.py), by the UTC weekday of the choosing run:
   Mon featured note · Tue open questions · Wed concept dossier · Thu book
@@ -117,8 +121,8 @@ sys.path.insert(0, str(IMPORT_DIR))
 
 import corpus as C  # noqa: E402  (tools/blyg-import: parsing, link resolution)
 from blyg_sync import (  # noqa: E402  (same request layer as the twice-daily sync)
-    DIGEST_PREFIX, AuthError, BlygApi, BlygError, clean_label, norm_base, site_from_api_base,
-    urllib_transport,
+    DIGEST_PREFIX, AuthError, BlygApi, BlygError, clean_label, describe_generate_miss, drop_unresolved_tk,
+    generated_content, norm_base, site_from_api_base, unresolved_tk, urllib_transport,
 )
 
 DEFAULT_API_BASE = 'https://blyg.worldmachines.org/api'
@@ -1072,13 +1076,25 @@ class FrontPage:
 
     # -- writing
     def generate_featured(self, item_id, content, pick, fallback_parts):
-        """Fill the featured TK scope (index 0) on the blyg; on failure, rewrite it as impyrt/excerpt."""
+        """Fill the featured TK scope (index 0) on the blyg; on failure, rewrite it as impyrt/excerpt.
+
+        A checkpoint answer (Studio 0.70.0: some link in the draft could not be read, nothing generated or saved)
+        counts as a failure and is NOT retried with `proceed`. The page links far more than the 8 items and 8 web
+        pages Studio reads before generating, so it checkpoints every time, and `proceed` would feed the model the
+        first 8 notes and pages the page happens to link (the digest, the explore list, member posts) and record
+        them as the blurb's sources. The blurb is meant to introduce one note from that note alone, which is what the
+        Workers AI fallback does; the checkpoint itself spends no blyg AI call.
+        """
         self.report['blyg_generate_calls'] += 1
         try:
             result = self.api.generate(item_id, 0)
-            self.report['blurb'] = 'tk'
-            log(f"  generated the featured blurb on the blyg ({len(result.get('text') or '')} chars, {result.get('model')})")
-            return result['contentMd']
+            generated = generated_content(result)
+            if generated is not None and not unresolved_tk(generated):
+                self.report['blurb'] = 'tk'
+                log(f"  generated the featured blurb on the blyg ({len(result.get('text') or '')} chars, "
+                    f"{result.get('model')})")
+                return generated
+            log(f'  ! the blyg generated no blurb ({describe_generate_miss(result)}); falling back')
         except BlygError as e:
             if isinstance(e, AuthError):
                 raise
@@ -1089,6 +1105,37 @@ class FrontPage:
                            members, explore)
         self.api.patch_item(item_id, content)
         return content
+
+    def featured_note_in(self, block):
+        """The note a featured block introduces (its first link after the heading), or None."""
+        if not block.startswith(FEATURED_HEADING):
+            return None
+        m = LINK_ID.search(block)
+        if not m:
+            return None
+        return next((self.corpus.by_path[path] for path, e in self.corpus.state.items()
+                     if e.get('id') == m.group(1) and path in self.corpus.by_path), None)
+
+    def healed_block(self, block, note=None):
+        """`block` made publishable: a featured blurb left as an unfilled TK scope becomes the static blurb.
+
+        A run that died between writing the TK scope and filling it (the 2026-11-23 checkpoint) leaves the working
+        copy with a scope that has no output, and every later publish is refused. The featured section is rebuilt
+        with static_blurb() (Workers AI as impyrt, else the note's own words), the hooks are kept as they are, and
+        any scope still without output is dropped, so the page always publishes.
+        """
+        if not unresolved_tk(block):
+            return block
+        note = note or self.featured_note_in(block)
+        dyk = re.search(rf'^(?:{re.escape(DYK_HEADING)}|{re.escape(DYK_FALLBACK_HEADING)})$', block, re.M)
+        if note is not None and block.startswith(FEATURED_HEADING):
+            log(f'  ! the featured blurb was never generated (unfilled TK scope); rewriting it for {note.path}')
+            block = featured_section(note, self.corpus, self.static_blurb(note)) + (
+                '\n\n' + block[dyk.start():].strip('\n') if dyk else '')
+        if unresolved_tk(block):
+            log('  ! dropping TK scopes that have no output so the page can be published')
+            block = drop_unresolved_tk(block)
+        return block
 
     def publish(self, item_id, note, content):
         """Publish; a link whose target was withdrawn since becomes plain text (one retry)."""
@@ -1142,7 +1189,7 @@ class FrontPage:
                 block = featured_section(pick['featured'], self.corpus, blurb) + '\n\n' + dyk_md
         else:
             log('  keeping today\'s featured note and hooks as they are')
-            block = kept
+            block = self.healed_block(kept)
             use_tk = False
         content = assemble(welcome, block, members, explore)
 
@@ -1169,6 +1216,13 @@ class FrontPage:
                 self.api.patch_item(item_id, content)
         if use_tk:
             content = self.generate_featured(item_id, content, pick, (welcome, members, explore, dyk_md))
+        if unresolved_tk(content):   # never publish (or be refused for) a scope with no output
+            block = featured_block_of(content)
+            healed = self.healed_block(block, pick['featured'] if pick else None) if block else None
+            fixed = content.replace(block, healed) if healed else drop_unresolved_tk(content)
+            if fixed != content:
+                content = fixed
+                self.api.patch_item(item_id, content)
 
         shown = series if series and series['published'] else None
         note = (f"minor: today's series post is {label(shown['title'], 80)}" if shown

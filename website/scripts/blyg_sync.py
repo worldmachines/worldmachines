@@ -165,6 +165,56 @@ class GenerationFailed(Exception):
     pass
 
 
+def generated_content(result):
+    """The working copy a generate call saved, or None when it saved nothing.
+
+    Studio's REST layer names it `contentMd` (src/api.ts maps tk-generate's internal `content_md`); the snake_case
+    spelling is accepted too. A checkpoint answer ({checkpoint: {read, total, failed}}, Studio 0.70.0) and any other
+    200 without the markdown mean nothing was generated, which callers must treat as a failed generation.
+    """
+    if not isinstance(result, dict) or result.get('checkpoint'):
+        return None
+    md = result.get('contentMd')
+    if not isinstance(md, str):
+        md = result.get('content_md')
+    return md if isinstance(md, str) and md.strip() else None
+
+
+def describe_generate_miss(result):
+    """One line on why a 200 from generate held no new working copy."""
+    cp = result.get('checkpoint') if isinstance(result, dict) else None
+    if isinstance(cp, dict):
+        failed = cp.get('failed') if isinstance(cp.get('failed'), list) else []
+        shown = '; '.join(f"{f.get('link')}: {f.get('reason')}" for f in failed[:3] if isinstance(f, dict))
+        more = f' (+{len(failed) - 3} more)' if len(failed) > 3 else ''
+        return (f"checkpoint: {cp.get('read')} of {cp.get('total')} links read, {len(failed)} could not be"
+                + (f' — {shown}{more}' if shown else ''))
+    keys = ', '.join(sorted(result)) if isinstance(result, dict) else type(result).__name__
+    return f'a 200 with no updated markdown (fields: {keys or "none"})'
+
+
+def generate_scope(api, item_id, idx, proceed_on_checkpoint=True):
+    """Generate scope `idx`; return the saved working copy, or raise GenerationFailed.
+
+    A checkpoint (unreadable links in the draft) spends no AI budget: Studio stops before calling the model. With
+    `proceed_on_checkpoint`, it is retried once with `proceed: true`, which generates without those links. BlygError
+    from either call propagates unchanged for the caller's own handling.
+    """
+    result = api.generate(item_id, idx)
+    content = generated_content(result)
+    if content is not None:
+        return content, result
+    log(f'    scope {idx} of {item_id}: {describe_generate_miss(result)}')
+    if proceed_on_checkpoint and isinstance(result, dict) and result.get('checkpoint'):
+        log('    generating it again without the unreadable links (proceed)')
+        result = api.generate(item_id, idx, proceed=True)
+        content = generated_content(result)
+        if content is not None:
+            return content, result
+        log(f'    scope {idx} of {item_id}: {describe_generate_miss(result)}')
+    raise GenerationFailed(f'scope {idx} of {item_id} was not generated ({describe_generate_miss(result)})')
+
+
 # ---------------------------------------------------------------- HTTP layer
 
 def urllib_transport(method, url, headers, data, timeout=60):
@@ -350,9 +400,15 @@ class BlygApi:
     def patch_item(self, item_id, content_md):
         return self.item_command('PATCH', item_id, f'/items/{q(item_id)}', {'contentMd': content_md})
 
-    def generate(self, item_id, scope):
+    def generate(self, item_id, scope, proceed=False):
+        """POST /items/{id}/generate. A 200 is either {text, model, contentMd, revision} or, since Studio 0.70.0,
+        {checkpoint: {read, total, failed}}: some link in the draft could not be read and nothing was generated or
+        saved. Read the answer with generated_content(); `proceed` generates without the unreadable links."""
+        body = {'scope': scope}
+        if proceed:
+            body['proceed'] = True
         # 429 here is the daily AI budget, not a rate limit: never retry it.
-        return self.item_command('POST', item_id, f'/items/{q(item_id)}/generate', {'scope': scope},
+        return self.item_command('POST', item_id, f'/items/{q(item_id)}/generate', body,
                                  ok=(200,), retry_429=False)
 
     def publish(self, item_id, note=None, change_category=None):
@@ -557,13 +613,58 @@ SOURCE_REF = re.compile(rf'!\[\[({ID_RE})(?:[ \t]*\|[^\n\]]*)?\]\]')
 LINK_REF = re.compile(rf'(?<!!)\[\[({ID_RE})(?:[ \t]*\|[^\n\]]*)?\]\]')
 
 
+IMPYRT_INLINE = re.compile(r'^\s*impyrt(?:[ \t]+[^\s=]+)?[ \t]*=', re.I)
+
+
+def parse_tk(content_md):
+    """([(start, end, body, has_output)], [error]) — studio src/tk.ts parseScopes, minus its code-span exemption.
+
+    A scope has output when it holds `[=]` or is an inline `[TK]impyrt[ model]=…[/TK]`. A scope without output, an
+    unterminated `[TK]` or a `[TK]` nested inside another scope makes publish answer 400 "one or more TK scopes are
+    not publish-ready".
+    """
+    scopes, errors, i = [], [], 0
+    while True:
+        start = content_md.find('[TK]', i)
+        if start == -1:
+            break
+        close = content_md.find('[/TK]', start + 4)
+        if close == -1:
+            errors.append((start, 'unterminated scope (missing [/TK])'))
+            break
+        nested = content_md.find('[TK]', start + 4)
+        if nested != -1 and nested < close:
+            errors.append((nested, 'nested scope'))
+            i = close + 5
+            continue
+        body = content_md[start + 4:close]
+        scopes.append((start, close + 5, body, '[=]' in body or bool(IMPYRT_INLINE.match(body))))
+        i = close + 5
+    return scopes, errors
+
+
+def unresolved_tk(content_md):
+    """True when publishing `content_md` would be refused for its TK scopes (no output, or malformed)."""
+    scopes, errors = parse_tk(content_md or '')
+    return bool(errors) or any(not done for *_, done in scopes)
+
+
+def drop_unresolved_tk(content_md):
+    """The text with every scope that has no output removed (last resort: never publish-blocking)."""
+    scopes, _ = parse_tk(content_md)
+    for start, end, _, done in reversed(scopes):
+        if not done:
+            content_md = content_md[:start] + content_md[end:]
+    return content_md
+
+
 def tk_scopes(content_md):
     """[(index, has_output, source_ids)] — mirrors studio src/tk.ts parseScopes for what we write."""
     out = []
-    for i, m in enumerate(TK_SCOPE.finditer(content_md)):
-        body = m.group(1)
+    for i, (_, _, body, done) in enumerate(parse_tk(content_md)[0]):
         instr = body.split('[=]', 1)[0]
-        out.append((i, '[=]' in body, SOURCE_REF.findall(instr)))
+        inline_impyrt = done and '[=]' not in body   # an impyrt scope declares no sources
+        out.append((i, done, [] if inline_impyrt else SOURCE_REF.findall(instr)))
     return out
 
 
@@ -1080,7 +1181,9 @@ class Sync:
             idx = todo[0]
             log(f'  generate scope {idx} of digest {item_id}')
             try:
-                result = self.api.generate(item_id, idx)
+                content, result = generate_scope(self.api, item_id, idx)
+            except GenerationFailed as e:
+                raise GenerationFailed(f'{e}. The digest {item_id} stays a draft; the next run retries it.') from e
             except BlygError as e:
                 if isinstance(e, AuthError):
                     raise
@@ -1100,7 +1203,6 @@ class Sync:
                         f'the model provider failed (HTTP 502: {e.message}); a provider error still counts '
                         f'against the AI budget (a config error does not). The digest {item_id} stays a draft; the next run retries it.') from e
                 raise GenerationFailed(f'generation failed: {e}. The digest {item_id} stays a draft.') from e
-            content = result['contentMd']
             log(f"    generated {len(result.get('text') or '')} chars with {result.get('model')}")
         if not tk_scopes(content) and not referenced_ids(content):
             log(f'  ! digest {item_id} has nothing left to publish; leaving it as a draft')

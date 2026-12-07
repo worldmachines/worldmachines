@@ -61,6 +61,7 @@ from pathlib import Path
 
 import blyg_front as F
 import corpus as C
+import blyg_sync as S
 from blyg_sync import AuthError, BlygError, norm_base
 
 SERIES_DAYS = {1: 'questions', 2: 'concepts', 3: 'books', 4: 'side-by-side', 5: 'terms', 6: 'oracle'}
@@ -1500,7 +1501,11 @@ class Runner:
             idx = todo[0]
             self.report['blyg_generate_calls'] += 1
             try:
-                result = self.api.generate(item_id, idx)
+                # A checkpoint (a link in the draft could not be read; Studio 0.70.0) spends no AI call and is
+                # retried once with `proceed`: a series post's links are context, its sources are the notes.
+                content, result = S.generate_scope(self.api, item_id, idx)
+            except S.GenerationFailed as e:
+                raise GenerationFailed(f'{e}; draft {item_id} stays and the next choosing run resumes it') from e
             except BlygError as e:
                 if isinstance(e, AuthError):
                     raise
@@ -1513,7 +1518,6 @@ class Runner:
                     continue
                 raise GenerationFailed(f'generation failed (HTTP {e.status}: {e.message}); draft {item_id} stays '
                                        'and the next choosing run resumes it') from e
-            content = result['contentMd']
             log(f"    generated scope {idx}: {len(result.get('text') or '')} chars with {result.get('model')}")
 
     @staticmethod

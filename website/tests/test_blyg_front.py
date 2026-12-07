@@ -98,6 +98,9 @@ class FakeStudio:
         self.memberships = {}   # hopper id → [membership rows with `item`], newest first
         self.subs = []
         self.generate_status = 200
+        # Studio 0.70.0: 'until-proceed' answers a checkpoint unless the call sends proceed: true; 'always' answers
+        # one every time; 'empty' answers a 200 with no fields at all. Nothing is saved in any of them.
+        self.checkpoint = None
         self.seq = 0
 
     def transport(self, method, url, headers, data):
@@ -163,6 +166,10 @@ class FakeStudio:
                 return bad
             if self.generate_status != 200:
                 return self.generate_status, err('rate-limit', 'daily AI call budget exceeded')
+            if self.checkpoint == 'empty':
+                return 200, {}
+            if self.checkpoint == 'always' or (self.checkpoint == 'until-proceed' and not body.get('proceed')):
+                return 200, {'checkpoint': {'read': 8, 'total': 31, 'failed': [{'link': '[[' + 'z' * 26 + ']]', 'reason': 'not read: over the limit of 8 linked items'}]}}
             md = item['contentMd']
             m = next(x for x in re.finditer(r'\[TK\](.*?)\[/TK\]', md, re.S) if not x.group(1).startswith('impyrt'))
             text = 'A generated blurb about the note.'
@@ -596,6 +603,107 @@ class PageTest(unittest.TestCase):
         ids = F.unresolved_link_ids(err)
         self.assertEqual(ids, {'a' * 26})
         self.assertEqual(F.unlink(content, ids), 'See A note and [[bbbbbbbbbbbbbbbbbbbbbbbbbb | B]].')
+
+
+class CheckpointTest(unittest.TestCase):
+    """Studio 0.70.0's generate checkpoint, and the thread it left stuck on 2026-11-23."""
+
+    def setUp(self):
+        self.c = make_corpus()
+
+    def featured(self, md):
+        return md.split(F.FEATURED_HEADING)[1].split(F.DYK_HEADING)[0]
+
+    def test_checkpoint_falls_back_to_impyrt_without_proceed(self):
+        for mode in ('always', 'until-proceed', 'empty'):
+            studio = FakeStudio()
+            studio.checkpoint = mode
+            r = run(self.c, studio, FakeAI(selection=good_selection), {'days': {}}, create=True)
+            self.assertTrue(r['published'], mode)
+            self.assertEqual(r['blurb'], 'impyrt', mode)
+            gens = studio.writes('/generate')
+            self.assertEqual(len(gens), 1, mode)
+            self.assertNotIn('proceed', gens[0][2], 'the featured blurb never generates from incidental links')
+            md = next(iter(studio.items.values()))['contentMd']
+            self.assertIn('[TK]impyrt @cf/google/gemma-4-26b-a4b-it=A blurb.', self.featured(md))
+            self.assertFalse(F.unresolved_tk(md))
+            self.assertIn('falling back', r['log'])
+
+    def test_checkpoint_and_no_workers_ai_quotes_the_note(self):
+        studio = FakeStudio()
+        studio.checkpoint = 'always'
+        r = run(self.c, studio, None, {'days': {}}, create=True)
+        self.assertTrue(r['published'])
+        self.assertEqual(r['blurb'], 'excerpt')
+        self.assertNotIn('[TK]', self.featured(next(iter(studio.items.values()))['contentMd']))
+
+    def stuck(self):
+        """A published page whose working copy holds an unfilled featured TK scope (dirty), as on 2026-11-23."""
+        studio, history = FakeStudio(), {'days': {}}
+        run(self.c, studio, FakeAI(selection=good_selection), history, create=True)
+        front_id = next(iter(studio.items))
+        item = studio.items[front_id]
+        md = item['contentMd']
+        featured_id = re.search(r'\*\*\[\[([0-9a-z]{26}) \|', self.featured(md)).group(1)
+        scope = re.search(r'\[TK\][^\[]*?(?:!\[\[[0-9a-z]{26}\]\])?\[=\][^\[]*\[/TK\]', self.featured(md)).group(0)
+        unfilled = f'[TK]{F.blurb_instruction()} ![[{featured_id}]][/TK]'
+        item['contentMd'] = md.replace(scope, unfilled)
+        item['dirty'] = True
+        item['revision'] += 1
+        self.assertTrue(F.unresolved_tk(item['contentMd']))
+        return studio, history, front_id, featured_id
+
+    def test_members_only_run_heals_the_stuck_thread(self):
+        studio, history, front_id, featured_id = self.stuck()
+        dyk_before = studio.items[front_id]['contentMd'].split(F.DYK_HEADING)[1].split(F.MEMBERS_HEADING)[0]
+        studio.calls.clear()
+        r = run(self.c, studio, FakeAI(), history, front_id=front_id, members_only=True)
+        self.assertTrue(r['published'])
+        self.assertEqual(studio.writes('/generate'), [], 'healing spends no blyg AI call')
+        item = studio.items[front_id]
+        self.assertEqual((item['status'], item['dirty']), ('public', False))
+        md = item['contentMd']
+        self.assertFalse(F.unresolved_tk(md))
+        self.assertIn(f'**[[{featured_id} |', self.featured(md), 'the same note stays featured')
+        self.assertIn('[TK]impyrt @cf/google/gemma-4-26b-a4b-it=A blurb.', self.featured(md))
+        self.assertEqual(md.split(F.DYK_HEADING)[1].split(F.MEMBERS_HEADING)[0], dyk_before, 'hooks kept')
+        self.assertIn('rewriting it for', r['log'])
+
+    def test_same_day_daily_run_heals_without_workers_ai(self):
+        studio, history, front_id, _ = self.stuck()
+        r = run(self.c, studio, None, history, front_id=front_id)   # chosen today: keeps the block
+        self.assertTrue(r['published'])
+        md = studio.items[front_id]['contentMd']
+        self.assertFalse(F.unresolved_tk(md))
+        self.assertIn('*From the note itself', self.featured(md))
+
+    def test_stuck_block_with_unknown_note_drops_the_scope(self):
+        front = F.FrontPage(self.c, site=SITE, history={'days': {}}, save=False)
+        block = (F.FEATURED_HEADING + '\n\n**[[' + 'q' * 26 + ' | Gone]]**\n\n[TK]write ![[' + 'q' * 26 + ']][/TK]\n\n'
+                 + F.DYK_HEADING + '\n\n- …[TK]impyrt m=that hooks stay[/TK]? (x)')
+        with contextlib.redirect_stdout(io.StringIO()):
+            healed = front.healed_block(block)
+        self.assertFalse(F.unresolved_tk(healed))
+        self.assertIn('[TK]impyrt m=that hooks stay[/TK]', healed)
+
+    def test_unresolved_tk_follows_studio_grammar(self):
+        ok = ['no scopes', '[TK]write it[=]done[/TK]', '[TK]impyrt=pasted[/TK]', '[TK]impyrt @cf/x/y=pasted[/TK]',
+              '[TK] impyrt m =pasted[/TK]', '[TK]write ![[' + 'a' * 26 + ']][=][/TK]']
+        bad = ['[TK]write it[/TK]', '[TK]impyrt[/TK]', '[TK]unterminated', '[TK]a [TK]b[=]c[/TK]',
+               '[TK]x[=]y[/TK] and [TK]write ![[' + 'a' * 26 + ']][/TK]']
+        for md in ok:
+            self.assertFalse(F.unresolved_tk(md), md)
+        for md in bad:
+            self.assertTrue(F.unresolved_tk(md), md)
+        self.assertEqual(F.drop_unresolved_tk('a [TK]x[/TK] b [TK]y[=]z[/TK]'), 'a  b [TK]y[=]z[/TK]')
+
+    def test_generated_content_reads_both_spellings(self):
+        import blyg_sync
+        self.assertEqual(blyg_sync.generated_content({'contentMd': 'x'}), 'x')
+        self.assertEqual(blyg_sync.generated_content({'content_md': 'y'}), 'y')
+        for miss in ({}, {'checkpoint': {'read': 0, 'total': 1, 'failed': []}}, {'contentMd': ''}, None,
+                     {'text': '', 'model': None}):
+            self.assertIsNone(blyg_sync.generated_content(miss))
 
 
 class HistoryFileTest(unittest.TestCase):
