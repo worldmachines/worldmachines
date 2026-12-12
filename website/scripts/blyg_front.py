@@ -117,9 +117,11 @@ sys.path.insert(0, str(IMPORT_DIR))
 
 import corpus as C  # noqa: E402  (tools/blyg-import: parsing, link resolution)
 from blyg_sync import (  # noqa: E402  (same request layer as the twice-daily sync)
-    DIGEST_PREFIX, AuthError, BlygApi, BlygError, clean_label, norm_base, site_from_api_base,
+    DIGEST_PREFIX, AuthError, BlygApi, BlygError, check_token, clean_label, norm_base, site_from_api_base,
     urllib_transport,
 )
+
+FRONT_SCOPES = 'owner:read owner:draft owner:publish'  # owner:manage too for the series hoppers
 
 DEFAULT_API_BASE = 'https://blyg.worldmachines.org/api'
 DEFAULT_SLUG = 'members'
@@ -1285,6 +1287,15 @@ def main(argv=None, transport=urllib_transport, ai_transport=urllib_transport, c
         sys.exit('ERROR: no front-page thread id. Run --create once, then set the repo variable BLYG_FRONT_ID '
                  '(or pass --id).')
     api = BlygApi(api_base, token, transport=transport, dry_run=a.dry_run) if token else None
+    if api:
+        # Before the corpus, the model or any write: a dead token stops the run here.
+        try:
+            granted = check_token(api, FRONT_SCOPES)
+        except AuthError as e:
+            print(f'::error::blyg token refused (HTTP {e.status}); mint a new Studio REST token', file=sys.stderr)
+            sys.exit(str(e))
+        if 'owner:manage' not in granted:
+            log('  ! the token lacks owner:manage: series hoppers cannot be created or filed into')
 
     ai = None
     acct, ai_token = os.environ.get('CLOUDFLARE_ACCOUNT_ID'), os.environ.get('CF_AI_TOKEN')

@@ -65,6 +65,33 @@ jobs:
       BLYG_API_BASE: ${{ vars.BLYG_API_BASE || 'https://blyg.worldmachines.org/api' }}
       BLYG_HOPPER_SLUG: ${{ vars.BLYG_HOPPER_SLUG || 'members' }}
     steps:
+      # Before checkout, Python or any script: an expired, revoked or
+      # under-scoped token ends the job here, so nothing is read, generated or
+      # posted. Studio REST tokens last at most 30 days.
+      - name: Check the blyg token
+        env:
+          NEEDED: 'owner:read owner:manage owner:draft owner:publish'
+        run: |
+          set -euo pipefail
+          mint="mint a new Studio REST token (blyg studio → More → Client access, scopes: $NEEDED) and update the BLYG_TOKEN secret"
+          if [ -z "${BLYG_TOKEN:-}" ]; then
+            echo "::error::the blyg token is not set; $mint"
+            exit 1
+          fi
+          caps="$RUNNER_TEMP/capabilities.json"
+          code=$(curl -sS --max-time 30 -o "$caps" -w '%{http_code}' \
+            -H "Authorization: Bearer $BLYG_TOKEN" "${BLYG_API_BASE%/}/capabilities")
+          if [ "$code" != 200 ]; then
+            echo "::error::blyg token refused (HTTP $code): $mint"
+            exit 1
+          fi
+          missing=$(jq -r --arg need "$NEEDED" '($need | split(" ")) - (.scopes // []) | join(" ")' "$caps")
+          if [ -n "$missing" ]; then
+            echo "::error::the blyg token lacks $missing: $mint"
+            exit 1
+          fi
+          echo "blyg token OK: $(jq -r '.scopes | join(" ")' "$caps")"
+
       - uses: actions/checkout@v4
         with:
           sparse-checkout: website/scripts
