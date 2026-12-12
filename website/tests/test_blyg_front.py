@@ -7,11 +7,13 @@ behind the script's transport seams, and the corpus is a few synthetic notes.
 import contextlib
 import io
 import json
+import os
 import re
 import sys
 import tempfile
 import unittest
 import urllib.parse
+from unittest import mock
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -98,6 +100,8 @@ class FakeStudio:
         self.memberships = {}   # hopper id → [membership rows with `item`], newest first
         self.subs = []
         self.generate_status = 200
+        self.caps_status = 200
+        self.scopes = ['owner:read', 'owner:manage', 'owner:draft', 'owner:publish']
         self.seq = 0
 
     def transport(self, method, url, headers, data):
@@ -130,6 +134,10 @@ class FakeStudio:
 
     def route(self, method, path, query, body):
         parts = path.strip('/').split('/')
+        if path == '/capabilities':
+            if self.caps_status != 200:
+                return self.caps_status, err('unauthorized', 'unauthorized')
+            return 200, {'contractVersion': '7.5.0', 'scopes': list(self.scopes)}
         if path == '/settings':
             assert method == 'GET', 'the front page never changes settings'
             return 200, {'postsPath': 'posts', 'frontPage': None, 'hopperFeeds': False}
@@ -607,6 +615,48 @@ class HistoryFileTest(unittest.TestCase):
             self.assertEqual(list(json.loads(path.read_text())['days']), ['2026-11-02'])
             self.assertEqual(F.load_history(path)['days']['2026-11-02'], {'x': 1})
             self.assertEqual(F.load_history(Path(d) / 'missing.json'), {'version': 1, 'days': {}})
+
+
+class TokenCheckTest(unittest.TestCase):
+    """A dead or under-scoped token stops main() before the corpus, the model or any write."""
+
+    def run_main(self, studio, argv):
+        ai = FakeAI(selection=good_selection)
+        loaded = []
+        with mock.patch.dict(os.environ, {'BLYG_MANAGE_TOKEN': 'tok', 'BLYG_API_BASE': API, 'BLYG_FRONT_ID': 'x',
+                                          'CF_AI_TOKEN': 'ai', 'CLOUDFLARE_ACCOUNT_ID': 'acct'}), \
+                mock.patch.object(F, 'Corpus', side_effect=lambda **k: loaded.append(k)), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit) as cm:
+                F.main(argv, transport=studio.transport, ai_transport=ai.transport)
+        return cm.exception, err.getvalue(), ai, loaded
+
+    def check_stopped(self, studio, argv):
+        exc, err, ai, loaded = self.run_main(studio, argv)
+        self.assertEqual([c[:2] for c in studio.calls], [('GET', '/capabilities')])
+        self.assertEqual(ai.prompts, [], 'no Workers AI call')
+        self.assertEqual(loaded, [], 'the corpus is not loaded')
+        return exc, err
+
+    def test_expired_token_daily(self):
+        studio = FakeStudio()
+        studio.caps_status = 401
+        exc, err = self.check_stopped(studio, [])
+        self.assertIn('::error::blyg token refused (HTTP 401)', err)
+        self.assertIn('Mint a new one', str(exc.code))
+
+    def test_expired_token_create_and_series_only(self):
+        for argv in (['--create'], ['--series-only', 'terms']):
+            with self.subTest(argv=argv):
+                studio = FakeStudio()
+                studio.caps_status = 401
+                self.check_stopped(studio, argv)
+
+    def test_missing_scope(self):
+        studio = FakeStudio()
+        studio.scopes = ['owner:read', 'owner:draft']
+        exc, _ = self.check_stopped(studio, [])
+        self.assertIn('owner:publish', str(exc.code))
 
 
 if __name__ == '__main__':

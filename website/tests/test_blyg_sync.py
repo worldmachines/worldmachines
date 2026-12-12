@@ -79,6 +79,7 @@ class FakeStudio:
         self.on_generate = None      # callable(item) run before each generate (to simulate a concurrent edit)
         self.withdrawn = set()
         self.status_override = None
+        self.scopes = ['owner:read', 'owner:manage', 'owner:draft', 'owner:publish']
         self.seq = 0
 
     def _id(self):
@@ -174,6 +175,8 @@ class FakeStudio:
 
     def route(self, method, path, query, body):
         parts = path.strip('/').split('/')
+        if path == '/capabilities' and method == 'GET':
+            return 200, {'contractVersion': '7.5.0', 'scopes': list(self.scopes)}
         if path == '/settings' and method == 'GET':
             return 200, dict(self.settings)
         if path == '/subscriptions' and method == 'GET':
@@ -897,6 +900,35 @@ class Auth(unittest.TestCase):
                                sleep=lambda s: None)
         self.assertIn('Mint a new one', str(cm.exception.code))
         self.assertIn('::error::BLYG_TOKEN refused (HTTP 403)', err.getvalue())
+
+    def run_main(self, h):
+        fetched = []
+        orig = h.fetch
+        h.fetch = lambda url: fetched.append(url) or orig(url)
+        with mock.patch.dict(os.environ, {'BLYG_TOKEN': 'tok', 'BLYG_API_BASE': API}), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit) as cm:
+                blyg_sync.main(['--poll-wait', '0'], transport=h.studio.transport, fetch=h.fetch,
+                               sleep=lambda s: None)
+        return cm.exception, err.getvalue(), fetched
+
+    def test_expired_token_stops_before_any_other_work(self):
+        h = history_harness()
+        h.studio.status_override = 401
+        exc, err, fetched = self.run_main(h)
+        self.assertEqual([c[:2] for c in h.studio.calls], [('GET', '/capabilities')],
+                         'one check, then nothing: no reads, no writes, no generation')
+        self.assertEqual(fetched, [], 'not even the public hopper list is read')
+        self.assertIn('::error::BLYG_TOKEN refused (HTTP 401)', err)
+        self.assertIn('Mint a new one', str(exc.code))
+
+    def test_missing_scope_stops_before_any_other_work(self):
+        h = history_harness()
+        h.studio.scopes = ['owner:read', 'owner:draft']
+        exc, err, fetched = self.run_main(h)
+        self.assertEqual([c[:2] for c in h.studio.calls], [('GET', '/capabilities')])
+        self.assertEqual(fetched, [])
+        self.assertIn('owner:manage owner:publish', str(exc.code))
 
     def test_missing_token(self):
         with mock.patch.dict(os.environ, {'BLYG_TOKEN': ''}):

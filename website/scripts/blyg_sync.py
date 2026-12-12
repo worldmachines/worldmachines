@@ -165,6 +165,23 @@ class GenerationFailed(Exception):
     pass
 
 
+def check_token(api, needed=TOKEN_SCOPES):
+    """Refuse to start on a dead or under-scoped token, before any other work.
+
+    One GET /capabilities, which answers 401 for an expired or revoked token
+    and lists a live one's scopes. Runs first in every entry point, so a run
+    on a bad token reads no corpus, calls no model and writes nothing.
+    Returns the granted scopes.
+    """
+    caps = api.get('/capabilities')
+    granted = set((caps or {}).get('scopes') or [])
+    missing = [s for s in needed.split() if s not in granted]
+    if missing:
+        raise AuthError(403, 'GET', '/capabilities',
+                        {'code': 'missing-scope', 'message': 'the token lacks ' + ' '.join(missing)})
+    return granted
+
+
 # ---------------------------------------------------------------- HTTP layer
 
 def urllib_transport(method, url, headers, data, timeout=60):
@@ -1240,6 +1257,11 @@ def main(argv=None, transport=urllib_transport, fetch=fetch_text, sleep=time.sle
                  f'with {TOKEN_SCOPES} and store it as the BLYG_TOKEN secret.')
     api_base = os.environ.get('BLYG_API_BASE') or DEFAULT_API_BASE
     api = BlygApi(api_base, token, transport=transport, dry_run=a.dry_run, sleep=sleep)
+    try:
+        check_token(api)
+    except AuthError as e:
+        print(f'::error::BLYG_TOKEN refused (HTTP {e.status}); mint a new Studio REST token', file=sys.stderr)
+        sys.exit(str(e))
     sync = Sync(
         api,
         fetch=fetch,
