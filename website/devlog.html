@@ -67,6 +67,10 @@
   <p class="devlog-intro">A running log of non-trivial changes, maintained by contributors.</p>
   <div class="devlog">
   <article class="devlog-entry">
+    <div class="devlog-meta">12 December 2026 · aneesh</div>
+    <p>The members' digest and the blyg's front page had been failing silently since 1 December, because their blyg token had expired (Studio tokens last at most 30 days). Nothing was posted on a dead token, but each run still started and loaded the notes before it found out, and two hand-run front-page modes could call the AI first. Both jobs now check the token as their very first step, before anything else runs, and stop with a "mint a new token" error if it is expired or lacks a permission. The scripts do the same check before loading notes or calling any model, so a run on a bad token reads, generates and posts nothing.</p>
+  </article>
+  <article class="devlog-entry">
     <div class="devlog-meta">7 November 2026 · aneesh</div>
     <p>The blyg's front page now runs a weekly rhythm. Monday keeps the featured note; Tuesday to Sunday the front page links to that day's series post: an open question from a member's notes with the notes that bear on it, a concept dossier (Legibility first), a book companion, two members' notes side by side, a term traced through several members' notes, and on Sunday an I Ching cast, done the WM-Divinations way, applied to an open question. Each post quotes the notes verbatim as checked partial quotes, adds one or two machine-written passages disclosed as generated, and is filed into its own public hopper (<code>/h/questions/</code>, <code>/h/concepts/</code> and so on). A series day uses at most two of the front-page token's AI calls, and if a post can't be finished the page shows the featured note and the next morning's run finishes the draft.</p>
   </article>
@@ -304,6 +308,6 @@
   </article>
   </div>
   </main>
-  <!-- built: 2026-11-07T08:25:31Z -->
+  <!-- built: 2026-12-12T04:04:28Z -->
 </body>
 </html>
