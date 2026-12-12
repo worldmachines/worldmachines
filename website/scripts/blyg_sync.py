@@ -368,9 +368,23 @@ class BlygApi:
         return self.item_command('PATCH', item_id, f'/items/{q(item_id)}', {'contentMd': content_md})
 
     def generate(self, item_id, scope):
+        """Generate one TK scope. Studio 0.70+ first reads every link in the draft and, when one
+        cannot be read, answers {checkpoint} and generates nothing (decision #117). These scripts'
+        sources are their ![[id]] directives; links are navigation, so log them and proceed."""
+        path = f'/items/{q(item_id)}/generate'
         # 429 here is the daily AI budget, not a rate limit: never retry it.
-        return self.item_command('POST', item_id, f'/items/{q(item_id)}/generate', {'scope': scope},
-                                 ok=(200,), retry_429=False)
+        out = self.item_command('POST', item_id, path, {'scope': scope}, ok=(200,), retry_429=False)
+        checkpoint = out.get('checkpoint') if isinstance(out, dict) else None
+        if checkpoint is None:
+            return out
+        for f in checkpoint.get('failed') or []:
+            log(f"    could not read {f.get('link')} ({f.get('reason')}); generating without it")
+        out = self.item_command('POST', item_id, path, {'scope': scope, 'proceed': True}, ok=(200,),
+                                retry_429=False)
+        if 'contentMd' not in out:
+            raise BlygError(200, 'POST', path, {'code': 'checkpoint', 'message': 'generate stopped at a checkpoint '
+                                                'even with proceed', 'details': out})
+        return out
 
     def publish(self, item_id, note=None, change_category=None):
         body = {}

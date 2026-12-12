@@ -76,6 +76,7 @@ class FakeStudio:
         self.items = {}         # id → item
         self.calls = []
         self.generate_failures = []  # status codes to return on the next generate calls
+        self.unreadable_links = []   # links Studio 0.70+ cannot read: generate answers {checkpoint} until proceed
         self.on_generate = None      # callable(item) run before each generate (to simulate a concurrent edit)
         self.withdrawn = set()
         self.status_override = None
@@ -258,9 +259,14 @@ class FakeStudio:
             item = self.items[parts[1]]
             if self.on_generate:
                 self.on_generate(item)
+            assert set(body) <= {'expectedRevision', 'scope', 'proceed'}, 'strict schema'
             bad = self._item_write(item, body)
             if bad:
                 return 409 if bad['code'] == 'revision-conflict' else 400, bad
+            if self.unreadable_links and not body.get('proceed'):
+                # Decision #117: nothing is generated, and the revision does not move.
+                return 200, {'checkpoint': {'read': 0, 'total': len(self.unreadable_links), 'failed': [
+                    {'link': link, 'reason': 'HTTP 404'} for link in self.unreadable_links]}}
             return self.generate(item, body['scope'])
         if parts[0] == 'items' and parts[2] == 'publish':
             item = self.items[parts[1]]
@@ -489,6 +495,19 @@ class EndToEnd(unittest.TestCase):
         _, second = h.run(max_sources=6, max_scopes=2)
         self.assertEqual([r['remoteId'] for r in second['filed']], [rid(12), rid(13)])
         self.assertEqual(len(h.studio.items), 2)
+
+    def test_unreadable_link_checkpoint_proceeds_without_it(self):
+        """Studio 0.70+ stops at a checkpoint when a link in the draft cannot be read; the digest's
+        sources are its directives, so the run logs the link and generates without it."""
+        h = history_harness()
+        link = 'https://blyg.worldmachines.org/h/members/'
+        h.studio.unreadable_links = [link]
+        h.run()
+        (digest,) = h.studio.items.values()
+        self.assertEqual(digest['status'], 'public')
+        gens = [c[2] for c in h.studio.calls if c[1].endswith('/generate')]
+        self.assertEqual([g.get('proceed') for g in gens], [None, True], 'asked once, then proceeded')
+        self.assertIn(f'could not read {link}', h.out.getvalue())
 
     def test_resume_unfinished_draft(self):
         h = history_harness()
